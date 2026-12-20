@@ -28,6 +28,18 @@ the kernel and modules yourself.
 
 The older Ubuntu kernels remain installed as fallback entries in GRUB.
 
+## Verify the aa3 packages before installation
+
+These packages target the **amd64 Surface Pro 7**. See the [aa3 release notes](RELEASE_NOTES.md) for the tested configuration and the [versioned download](https://github.com/geocausa/surface-pro7-kernel-7.1.2-touch/releases/tag/v7.1.2-surface-aa3) for the three Debian packages.
+
+For a manual check without installing anything, download all three `.deb` files into one directory. From that directory run the following command with the path to the repository’s [SHA256SUMS](SHA256SUMS).
+
+```sh
+sha256sum --check /path/to/surface-pro7-kernel-7.1.2-touch/SHA256SUMS
+```
+
+Expect three matching files. Stop if a file is missing or its digest differs.
+
 ## Quick Install
 
 Clone this repository and run the installer. The release packages are downloaded
