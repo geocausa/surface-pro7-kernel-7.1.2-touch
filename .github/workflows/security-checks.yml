@@ -1,0 +1,125 @@
+name: Security checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '55 5 * * 3'
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify and install scanners
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_scanner() {
+            curl --fail --silent --show-error --location --retry 2 --proto '=https' "$2" -o "$1.archive"
+            echo "$3  $1.archive" | sha256sum --check --status
+            tar -xOf "$1.archive" "$4" > "$1"
+            chmod 700 "$1"
+          }
+          install_scanner gitleaks \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
+            gitleaks
+          install_scanner zizmor \
+            https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz \
+            3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 \
+            zizmor
+          install_scanner shellcheck \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz \
+            28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 \
+            shellcheck-v0.12.0/shellcheck
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check current files and GitHub Actions
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          errors = 0
+
+          def run(name, *args, codes=(0, 1)):
+              result = subprocess.run([temp / name, *args], capture_output=True)
+              if result.returncode not in codes:
+                  raise SystemExit(f"{name} could not complete (exit {result.returncode})")
+              return json.loads(result.stdout)
+
+          def summary(label, count):
+              print(f"{label}: {count}")
+
+          def location(rule, path, line):
+              print(f"  {rule} at {ascii(path)} line {int(line)}")
+
+          def fingerprint(rule, path, start, end):
+              lines = Path(path).read_bytes().split(b"\n")
+              assert 0 < start <= end <= len(lines)
+              key = json.dumps([rule, path, start, end]).encode()
+              return hashlib.sha256(key + b"\0" + b"\n".join(lines[start-1:end])).hexdigest()
+
+          # Scan the checked-out tree. Keep matched values and raw output out of the logs.
+          known = set()
+          leaks = run("gitleaks", "dir", "--no-banner", "--no-color", "--redact=100",
+                      "--exit-code=4", "--report-format=json", "--report-path=-", ".", codes=(0, 4))
+          reviewed = 0
+          for hit in leaks or []:
+              key = fingerprint(hit["RuleID"], hit["File"], hit["StartLine"], hit["EndLine"])
+              if key in known:
+                  reviewed += 1
+                  known.remove(key)
+              else:
+                  errors += 1
+                  location(hit["RuleID"], hit["File"], hit["StartLine"])
+          summary("Gitleaks reviewed matches", reviewed)
+          summary("Gitleaks matches requiring review", len(leaks or []) - reviewed)
+
+          # Offline only. Report existing observations and fail on new ones.
+          previous = set()
+          audits = run("zizmor", "--offline", "--no-progress", "--format", "json",
+                       "--min-severity", "medium", ".github/workflows", codes=(0, 11, 12, 13, 14))
+          existing = 0
+          for item in audits:
+              point = next(p for p in item["locations"] if p["symbolic"]["kind"] == "Primary")
+              path = point["symbolic"]["key"]["Local"]["verbatim_path"]
+              span = point["concrete"]["location"]
+              start, end = [span[k]["row"] + 1 for k in ("start_point", "end_point")]
+              key = fingerprint(item["ident"], path, start, end)
+              if key in previous:
+                  previous.remove(key)
+                  existing += 1
+                  label = "previous"
+              else:
+                  errors += 1
+                  label = "new"
+              location(label + " " + item["ident"], path, start)
+          if existing:
+              print(f"::warning::{existing} existing workflow observations. See the job log for locations.")
+          summary("New workflow observations", len(audits) - existing)
+
+          scripts = [str(p) for p in Path(".").rglob("*.sh") if p.is_file() and not p.is_symlink()]
+          if scripts:
+              issues = run("shellcheck", "--norc", "-S", "error", "-f", "json", "--", *scripts)
+              for issue in issues:
+                  location("SC" + str(issue["code"]), issue["file"], issue["line"])
+              errors += len(issues)
+              summary("ShellCheck errors", len(issues))
+
+          if errors:
+              raise SystemExit(f"{errors} findings need attention")
+          PY
